@@ -264,8 +264,7 @@ function txModel(tx: Transaction, kind: ExportKind) {
 
 /**
  * The newest exported model: the head of the chain (highest version, then latest issued).
- * The chain is one line, with no branching (CIM ModelOps PoC), so every export builds on
- * the head and only transactions after it can be exported.
+ * Full exports always append to this head (or the base SSH model when nothing is exported yet).
  */
 function headModel(): ModelRow | null {
   const sorted = [...modelRows].sort(
@@ -274,30 +273,21 @@ function headModel(): ModelRow | null {
   return sorted[0] ?? null;
 }
 
-/** What a new export builds on: the head model, else the base SSH model (version 1). */
+/** What a new Full export builds on: the head model, else the base SSH model (version 1). */
 function headPrior(): Prior {
   const head = headModel();
   if (head) return { iri: head.model.value, version: versionOf(head) };
   return { iri: baseModel!.g, version: parseInt(baseModel!.version, 10) || 1 };
 }
 
-/** The transaction the head model was exported at (only it can be From). */
-function isHeadTx(tx: Transaction) {
-  const head = headModel();
-  return !!head?.issued && sameInstant(head.issued.value, tx.time);
+/** Any exported model at this transaction (Full preferred), used as Diff From / prior. */
+function modelAtTx(tx: Transaction) {
+  return txModel(tx, "full") ?? txModel(tx, "diff") ?? null;
 }
 
-/** Exports only go forward: a transaction later than the head model. */
-function canExportAt(tx: Transaction) {
-  const head = headModel();
-  if (!head?.issued) return true;
-  return ms(tx.time) > ms(head.issued.value) && !isHeadTx(tx);
-}
-
-/** Tooltip for an export button that can't be used because the chain has moved past it. */
-function pastHeadTitle() {
-  const head = headModel();
-  return head ? `Only transactions after the newest model (v${versionOf(head)}, ${head.issued?.value}) can be exported` : "";
+/** Rows with at least one Full/Diff download link can be picked as Diff From. */
+function canBeFrom(tx: Transaction) {
+  return modelAtTx(tx) != null;
 }
 
 /** GraphDB Workbench link that opens a query on the transaction's switch states, using the Switches filter. */
@@ -371,9 +361,9 @@ function exportButton(label: string, title: string, enabled: boolean, onClick: (
 function renderHistory() {
   // Export state comes from the Models list; until it has loaded, nothing can be exported or picked.
   const ready = modelsLoaded && baseModel != null;
-  renderHistoryHint(ready);
-  // From can only be the head model's transaction; drop a stale pick after the head moves.
-  const fromTx = transactions.find((t) => t.id === fromTxId && isHeadTx(t)) ?? null;
+  renderHistoryHint();
+  // From is any transaction that already has a Full/Diff link; drop a stale pick if the links go away.
+  const fromTx = transactions.find((t) => t.id === fromTxId && canBeFrom(t)) ?? null;
   if (!fromTx) fromTxId = null;
   historyBody.replaceChildren(
     ...transactions.flatMap((tx) => {
@@ -403,14 +393,12 @@ function renderHistory() {
       fromTd.className = "pick";
       const fromCb = document.createElement("input");
       fromCb.type = "checkbox";
-      const canBeFrom = ready && isHeadTx(tx);
-      fromCb.disabled = !canBeFrom;
+      const pickable = ready && canBeFrom(tx);
+      fromCb.disabled = !pickable;
       fromCb.checked = fromTxId === tx.id;
-      fromCb.title = canBeFrom
-        ? "Start a difference model from the newest model, exported here"
-        : full || diff
-          ? "Only the newest model can be a From"
-          : "Export a model at this transaction first";
+      fromCb.title = pickable
+        ? "Start a difference model from a model exported here"
+        : "Export a model at this transaction first";
       fromCb.onchange = () => {
         fromTxId = fromCb.checked ? tx.id : null;
         renderHistory();
@@ -453,7 +441,9 @@ function renderHistory() {
 
       const exportTd = document.createElement("td");
       exportTd.className = "actions-cell";
-      const forward = ready && canExportAt(tx);
+      // Diff is enabled for every later transaction in the same graph as the selected From.
+      const canDiff =
+        ready && !!fromTx && ms(tx.time) > ms(fromTx.time) && fromTx.g === tx.g;
       // Full and Diff each get a fixed-width slot, so they line up whether they're a link or a button.
       const slot = (el: HTMLElement) => {
         const span = document.createElement("span");
@@ -466,20 +456,22 @@ function renderHistory() {
           ? downloadLink("Full", full)
           : exportButton(
               "Full",
-              forward || !ready ? `Export a Full model at ${tx.time}` : pastHeadTitle(),
-              forward,
+              `Export a Full model at ${tx.time}`,
+              ready,
               () => exportFull(tx),
             )),
         slot(diff
           ? downloadLink("Diff", diff)
           : exportButton(
               "Diff",
-              !forward && ready
-                ? pastHeadTitle()
-                : fromTx
+              fromTx
+                ? canDiff
                   ? `Export a Difference model from ${fromTx.time} to ${tx.time}`
-                  : "Select the newest model as From first",
-              forward && !!fromTx && fromTx.g === tx.g,
+                  : fromTx.g !== tx.g
+                    ? "Difference models stay within the same named graph"
+                    : "Select an earlier From transaction first"
+                : "Select a From transaction with an exported model first",
+              canDiff,
               () => exportDiff(fromTx!, tx),
             )),
       );
@@ -505,15 +497,12 @@ function renderHistory() {
   );
 }
 
-/** One line above History, shown only when no transaction can be exported, saying why. */
-function renderHistoryHint(ready: boolean) {
-  const head = headModel();
-  const nothingToExport = ready && !transactions.some(canExportAt);
-  historyHint.hidden = !nothingToExport;
-  if (!nothingToExport) return;
-  historyHint.textContent = transactions.length
-    ? `Nothing to export yet: the newest model (v${head ? versionOf(head) : 1}) is at the latest transaction. Make a change on the Switches tab first.`
-    : "No transactions yet. Make a change on the Switches tab first.";
+/** One line above History when there are no transactions yet. */
+function renderHistoryHint() {
+  const empty = transactions.length === 0;
+  historyHint.hidden = !empty;
+  if (!empty) return;
+  historyHint.textContent = "No transactions yet. Make a change on the Switches tab first.";
 }
 
 async function exportFull(tx: Transaction) {
@@ -527,8 +516,9 @@ async function exportFull(tx: Transaction) {
 }
 
 async function exportDiff(fromTx: Transaction, tx: Transaction) {
-  if (!isHeadTx(fromTx)) throw new Error(`From must be the newest model's transaction`);
-  const prior = headPrior();
+  const priorModel = modelAtTx(fromTx);
+  if (!priorModel) throw new Error(`From must be a transaction with an exported model`);
+  const prior: Prior = { iri: priorModel.model.value, version: versionOf(priorModel) };
   const version = prior.version + 1;
   statusEl.textContent = `Exporting Difference model v${version}, ${fromTx.time} → ${tx.time}…`;
   await sparqlUpdate(REPO_DIFF, buildDiffModelUpdate(tx.g, fromTx.time, tx.time, prior.iri, version));
